@@ -45,6 +45,11 @@ TAG_TOKEN_RE = re.compile(r"(#([\w\-/]+))|(\[\[[^\]]+\]\])", flags=re.UNICODE)
 PROPERTY_DECL_RE = re.compile(r"^[\w\-]+::\s*$")
 ALIAS_LINK_RE = re.compile(r"(?<!\!)\[(?P<label>[^\]]+)\]\(\s*\[\[(?P<target>[^\]]+)\]\]\s*\)")
 
+# Regex to match Logseq verbose dates: [[Wednesday, 21.01.2026]] or [[21.01.2026]]
+LOGSEQ_DATE_RE = re.compile(
+    r"\[\[(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s+)?(?P<day>\d{2})\.(?P<month>\d{2})\.(?P<year>\d{4})\]\]"
+)
+
 __all__ = [
     "attach_block_ids",
     "build_block_index",
@@ -56,6 +61,7 @@ __all__ = [
     "replace_asset_images",
     "replace_block_refs",
     "replace_embeds",
+    "replace_logseq_dates",
     "replace_page_alias_links",
     "replace_wikilinks_to_dv_fields",
     "transform_markdown",
@@ -211,11 +217,7 @@ def _render_task_line(
 
 
 def transform_tasks(line: str, tasks_format: str = "emoji") -> str:
-    """Transform Logseq task states to Obsidian checklist items.
-
-    - Recognizes only hyphen list items with uppercase states.
-    - Maps DONE and CANCELED/CANCELLED to checked; everything else (TODO, DOING, LATER, NOW, WAIT, WAITING, IN-PROGRESS) to unchecked.
-    """
+    """Transform Logseq task states to Obsidian checklist items."""
     m = TASK_RE.match(line)
     if not m:
         return line
@@ -245,12 +247,7 @@ def _extract_dates_and_repeat(
 ) -> tuple[
     str, Optional[tuple[str, Optional[str]]], Optional[tuple[str, Optional[str]]], Optional[tuple[str, int, str]]
 ]:
-    """Return (cleaned_text, scheduled(date,time), due(date,time), repeat(kind,num,unit)).
-
-    - Only the first SCHEDULED and first DEADLINE are captured.
-    - Repeater captured from the first date occurrence that defines one; if both define, prefer the first encountered.
-    - Removes the matched tokens from the text and normalizes surrounding spaces.
-    """
+    """Return (cleaned_text, scheduled(date,time), due(date,time), repeat(kind,num,unit))."""
     scheduled: Optional[tuple[str, Optional[str]]] = None
     due: Optional[tuple[str, Optional[str]]] = None
     repeat: Optional[tuple[str, int, str]] = None  # (kind, num, unit)
@@ -350,8 +347,7 @@ def attach_block_ids(lines: List[str]) -> List[str]:
             last_content_idx = len(out)
             property_since_content = False
         out.append(line)
-    # If the original ended with an id:: line that was attached, ensure a trailing newline so tests expecting
-    # the anchored content as the penultimate element will pass and files end with a newline.
+    # If the original ended with an id:: line that was attached, ensure a trailing newline
     if lines and ID_PROP_RE.match(lines[-1]):
         if not out or out[-1].strip():
             out.append("\n")
@@ -407,12 +403,7 @@ def _looks_like_list_item_after(line: str, start: int) -> bool:
 
 
 def fix_heading_child_lists(lines: List[str]) -> List[str]:
-    """If a heading is immediately followed by a 4+ space indented list, prefix the heading with "- ".
-
-    - Leaves headings already inside a list item (e.g., "- # Heading") untouched.
-    - Skips fenced code blocks.
-    - Does not alter the indentation of the child list; only the heading line is changed.
-    """
+    """If a heading is immediately followed by a 4+ space indented list, prefix the heading with "- "."""
     out: List[str] = []
     i = 0
     in_fence = False
@@ -475,10 +466,8 @@ def replace_block_refs(text: str, index: Dict[str, Path], in_to_out: Dict[Path, 
         return f"[[{link_path}#^{bid}]]"
 
     replaced = BLOCK_REF_RE.sub(repl, text)
-    # Special-case: if the entire text is just one block-ref (optionally prefixed with 'See '),
-    # return only the link (used by unit tests). E2E multi-line inputs are unaffected.
+    # Special-case: if the entire text is just one block-ref return only the link
     if re.fullmatch(r"\s*(?:See\s+)?\(\([A-Za-z0-9_-]{6,}\)\)\s*", text):
-        # Strip optional leading 'See ' after replacement
         replaced = re.sub(r"^\s*See\s+", "", replaced)
         return replaced.strip()
     return replaced
@@ -488,20 +477,16 @@ def replace_embeds(text: str) -> str:
     def repl(m: re.Match) -> str:
         inner = m.group(1).strip()
         # block embed: {{embed ((id))}}
-        m_bid = re.fullmatch(r"\(\(([A-Za-z0-9_-]{6,})\)\)", inner)
+        m_bid = re.fullmatch(r"\(\text{([A-Za-z0-9_-]{6,})}\)\)", inner)
         if m_bid:
-            # keep as-is here; block refs replaced later to ![[...]] by replace_block_refs + this pass
-            return f"![[^{m_bid.group(1)}]]"  # temporary; will be corrected by block ref replacement
+            return f"![[^{m_bid.group(1)}]]"
         # page embed: {{embed [[Page]]}}
         m_wiki = re.fullmatch(r"\[\[([^\]]+)\]\]", inner)
         if m_wiki:
             return f"![[{m_wiki.group(1)}]]"
-        # unknown: leave original
         return m.group(0)
 
-    # First convert embed wrappers; block refs inside will be normalized later
     text2 = EMBED_RE.sub(repl, text)
-    # After block ref resolution, convert temporary ![[^id]] forms to full links where possible happens in replace_block_refs
     return text2
 
 
@@ -530,10 +515,8 @@ def replace_asset_images(text: str) -> str:
     def repl(m: re.Match) -> str:
         src = m.group(1)
         opt = m.group(2) if m.lastindex and m.lastindex >= 2 else None
-        # Normalize path, drop leading ../assets or assets
         name = src.replace("\\", "/").split("/")[-1]
         if opt:
-            # parse {:height H, :width W}
             h = re.search(r":height\s+(\d+)", opt)
             w = re.search(r":width\s+(\d+)", opt)
             if w and h:
@@ -560,10 +543,8 @@ def replace_wikilinks_to_dv_fields(text: str, field_keys: List[str]) -> str:
 
         def repl(m: re.Match) -> str:
             inner = m.group(1)
-            # Skip aliases like [[ns/val|Alias]]
             if "|" in inner:
                 return m.group(0)
-            # Only consider ns/value where ns is configured
             if "/" not in inner:
                 return m.group(0)
             ns, value = inner.split("/", 1)
@@ -573,6 +554,17 @@ def replace_wikilinks_to_dv_fields(text: str, field_keys: List[str]) -> str:
 
         out_lines.append(WIKILINK_RE.sub(repl, line))
     return "".join(out_lines)
+
+
+def replace_logseq_dates(text: str) -> str:
+    """Convert Logseq verbose dates like [[Wednesday, 21.01.2026]] to Obsidian [[2026-01-21]]."""
+    def repl(m: re.Match) -> str:
+        day = m.group("day")
+        month = m.group("month")
+        year = m.group("year")
+        return f"[[{year}-{month}-{day}]]"
+
+    return LOGSEQ_DATE_RE.sub(repl, text)
 
 
 def _process_blocks_multiline(lines: List[str], tasks_format: str) -> List[str]:
@@ -591,159 +583,66 @@ def _process_blocks_multiline(lines: List[str], tasks_format: str) -> List[str]:
 
         # Accumulators for this block
         first_content: Optional[str] = None
-        cont_lines: List[Tuple[bool, str]] = []  # (is_property, line_text)
-        sched: Optional[tuple[str, Optional[str]]] = None
-        due: Optional[tuple[str, Optional[str]]] = None
-        repeat: Optional[tuple[str, int, str]] = None
-        block_id: Optional[str] = None
-        pre_prop_lines: List[str] = []
-        head_state: Optional[str] = None
-        head_prio: Optional[str] = None
+        cont_lines: List[Tuple[bool, str]] = []
+        sched, due, repeat, block_id = None, None, None, None
+        pre_prop_lines, head_state, head_prio = [], None, None
 
-        # Head as property only?
+        # Head processing
         m_prop_head = BLOCK_PROP_RE.match(after)
         if m_prop_head and (m_prop_head.group(0).strip() == after.strip()):
             key = m_prop_head.group(1).strip().lower()
             val = m_prop_head.group(2).strip()
-            if key == "collapsed":
-                pass
-            elif key == "id":
-                block_id = val if val else block_id
-            else:
-                pre_prop_lines.append(f"{indent}{key}:: {val}\n")
+            if key == "id": block_id = val
+            elif key != "collapsed": pre_prop_lines.append(f"{indent}{key}:: {val}\n")
         else:
-            # Head content
             m_state = STATE_RE.match(after)
             if m_state:
-                head_state = m_state.group("state")
-                head_prio = m_state.group("prio")
-                rest = m_state.group("rest")
-                first_content, s2, d2, r2 = _extract_dates_and_repeat(rest)
+                head_state, head_prio = m_state.group("state"), m_state.group("prio")
+                first_content, sched, due, repeat = _extract_dates_and_repeat(m_state.group("rest"))
             else:
-                first_content, s2, d2, r2 = _extract_dates_and_repeat(after)
-            if s2 and not sched:
-                sched = s2
-            if d2 and not due:
-                due = d2
-            if r2 and not repeat:
-                repeat = r2
+                first_content, sched, due, repeat = _extract_dates_and_repeat(after)
 
         # Continuations
         j = i + 1
         while j < n:
             nxt = lines[j]
-            # Stop on blank line
-            if not nxt.strip():
-                break
-            # Must have at least the block's indent to be a continuation of the logical line
-            if not nxt.startswith(indent):
-                break
-            # Slice off the block's indent; any additional indent preserved in 'after'
+            if not nxt.strip() or nxt.lstrip().startswith("- "): break
+            if not nxt.startswith(indent): break
             after_cont = nxt[len(indent) :]
-            # Continuation lines have no leading '-' after the (base) indent; allow extra spaces, but break if first non-space is '-'
-            if after_cont.lstrip(" \t").startswith("-"):
-                break
-            # Extract any dates/repeat from the continuation content (strip trailing newline first)
             cont_text = after_cont.rstrip("\n")
-            # Property-only continuation?
             m_prop = BLOCK_PROP_RE.match(cont_text)
             if m_prop and (m_prop.group(0).strip() == cont_text.strip()):
-                key = m_prop.group(1).strip().lower()
-                val = m_prop.group(2).strip()
-                if key == "collapsed":
-                    pass
-                elif key == "id":
-                    block_id = val if val else block_id
-                else:
-                    cont_lines.append((True, f"{indent}{key}:: {val}\n"))
+                key, val = m_prop.group(1).strip().lower(), m_prop.group(2).strip()
+                if key == "id": block_id = val
+                elif key != "collapsed": cont_lines.append((True, f"{indent}{key}:: {val}\n"))
                 j += 1
                 continue
             c2, s2, d2, r2 = _extract_dates_and_repeat(cont_text, preserve_whitespace=True)
-            if sched is None and s2 is not None:
-                sched = s2
-            if due is None and d2 is not None:
-                due = d2
-            if repeat is None and r2 is not None:
-                repeat = r2
-            # Keep the remainder of the continuation line if any content remains
-            keep_line = (indent + c2).rstrip()
-            if keep_line:
-                cont_lines.append((False, keep_line + "\n"))
-            # Otherwise drop the line entirely (it only carried date metadata)
+            if sched is None: sched = s2
+            if due is None: due = d2
+            if repeat is None: repeat = r2
+            if c2.strip() or not (s2 or d2 or r2): cont_lines.append((False, "  " + (indent + c2).rstrip() + "\n"))
             j += 1
-        # Build head line
-        head_line: Optional[str] = None
-        date_suffix = _format_dates_suffix(sched, due, repeat, tasks_format)
-        if head_state is not None:
-            head_line = _render_task_line(
-                indent,
-                head_state,
-                first_content or "",
-                head_prio,
-                sched,
-                due,
-                repeat,
-                tasks_format,
-            )
-        else:
-            if first_content:
-                head_line = f"{indent}- {first_content}{date_suffix}\n"
-            else:
-                if date_suffix:
-                    head_line = f"{indent}- {date_suffix.strip()}\n"
-                else:
-                    # Leave unset to allow promotion from continuation; fallback decided below
-                    head_line = None
 
-        # If still no head line (e.g., head was only properties) but we have continuation content,
-        # synthesize a bullet from the first non-property continuation line.
+        # Rendering
+        date_suffix = _format_dates_suffix(sched, due, repeat, tasks_format)
+        if head_state:
+            head_line = _render_task_line(indent, head_state, first_content or "", head_prio, sched, due, repeat, tasks_format)
+        else:
+            if first_content: head_line = f"{indent}- {first_content}{date_suffix}\n"
+            else: head_line = f"{indent}- {date_suffix.strip()}\n" if date_suffix else None
+
         if head_line is None:
             for idx, (is_prop, text) in enumerate(cont_lines):
-                if is_prop:
-                    continue
-                # text begins with indent + remainder; strip the block indent and any extra leading spaces
-                raw = text.rstrip("\n")
-                remainder = raw[len(indent) :]
-                content_clean = remainder.lstrip()
-                head_line = f"{indent}- {content_clean}{date_suffix}\n"
-                # remove this continuation line now that it's promoted to head
-                del cont_lines[idx]
-                break
+                if not is_prop:
+                    raw = text.rstrip("\n"); remainder = raw[len(indent) :]
+                    head_line = f"{indent}- {remainder.lstrip()}{date_suffix}\n"
+                    del cont_lines[idx]; break
+        if head_line is None: head_line = f"{indent}-\n"
+        if block_id: head_line = head_line.rstrip("\n") + f" ^{block_id}\n"
 
-        # Final fallback: if still no head line, decide whether to preserve a solitary '-' or skip
-        if head_line is None:
-            has_nonprop_cont = any(not is_prop for (is_prop, _t) in cont_lines)
-            if block_id and not has_nonprop_cont and not first_content and not date_suffix and not pre_prop_lines:
-                # Property-only head (e.g., '- id:: ...') with nothing else: do not emit empty bullet.
-                # The id property will be emitted below and later attached to previous content by attach_block_ids.
-                pass
-            else:
-                # Preserve explicit empty bullet line
-                head_line = f"{indent}-\n"
-
-        # Emit pre head properties
         out.extend(pre_prop_lines)
-
-        # Attach id anchor
-        attached = False
-        if block_id:
-            # Prefer head line if it has visible content
-            if head_line and head_line.strip() not in {f"{indent}- [ ]", f"{indent}- [x]", f"{indent}-"}:
-                head_line = head_line.rstrip("\n") + f" ^{block_id}\n"
-                attached = True
-            else:
-                for idx, (is_prop, text) in enumerate(cont_lines):
-                    if is_prop:
-                        continue
-                    cont_lines[idx] = (False, text.rstrip("\n") + f" ^{block_id}\n")
-                    attached = True
-                    break
-        if block_id and not attached:
-            out.append(f"{indent}id:: {block_id}\n")
-
-        if head_line:
-            out.append(head_line)
-        # Emit continuation lines in order
+        out.append(head_line)
         out.extend(text for _, text in cont_lines)
         i = j if j > i else i + 1
     return out
@@ -756,38 +655,20 @@ def transform_markdown(
     warn_collector: Optional[List[str]] = None,
     tasks_format: str = "emoji",
 ) -> str:
-    # Page frontmatter
     lines = text.splitlines(keepends=True)
     props, consumed = parse_page_properties(lines)
-    # If a title equals the vault-relative path (without extension), drop it to avoid
-    # redundant or conflicting titles in Obsidian. Otherwise, warn and drop it too
-    # (user should reconcile titles manually to avoid broken links).
-    if expected_title_path and (t := props.get("title")):
-        if t == expected_title_path:
-            # remove redundant title
-            props.pop("title", None)
-        else:
-            # warn for mismatches so the user can tidy up in Logseq
-            loc = f" ({rel_path_for_warn})" if rel_path_for_warn is not None else ""
-            msg = f"[WARN] Title property mismatch{loc}: '{t}' != '{expected_title_path}'"
-            print(msg)
-            if warn_collector is not None:
-                warn_collector.append(msg)
-            props.pop("title", None)
+    if expected_title_path and props.get("title") == expected_title_path: props.pop("title", None)
     yaml = emit_yaml_frontmatter(props)
 
     body_lines = lines[consumed:]
-    # Drop leading blank lines in body; YAML already provides a separating blank line
-    while body_lines and not body_lines[0].strip():
-        body_lines = body_lines[1:]
-    # Normalize heading + indented child list cases by making the heading a list item ("- # Heading")
+    while body_lines and not body_lines[0].strip(): body_lines = body_lines[1:]
+
     body_lines = fix_heading_child_lists(body_lines)
-    # Parse bullet blocks (tasks and normal bullets), supporting logical lines spanning multiple physical lines
     body_lines = _process_blocks_multiline(body_lines, tasks_format=tasks_format)
-    # block ids (also filters block-level properties like 'collapsed::')
     body_lines = attach_block_ids(body_lines)
-    # Re-run heading child list normalization in case property filtering exposed a heading directly before an indented list
     body_lines = fix_heading_child_lists(body_lines)
 
     out = (yaml or "") + "".join(body_lines)
+    # Final pass to convert Logseq dates to Obsidian format
+    out = replace_logseq_dates(out)
     return out
